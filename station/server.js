@@ -8,6 +8,7 @@ import { routes } from '../trail/catalog.js';
 import { openStore } from './storage.js';
 import { desk,evidence,home,record,visitor } from './views.js';
 import { reconciliation } from './audit.js';
+import { operation } from './recovery.js';
 import { csv,overview,pending,series } from './report.js';
 
 function send(res,value,status=200,type='application/json',extra={}) {
@@ -53,6 +54,10 @@ function view(store,req,res,path,params) {
   }
   if (path === '/api/entry' || path === '/api/return') return send(res,desk(live,path.slice(5)));
   if (path === '/api/reconcile') return send(res,reconciliation(state,route));
+  if (path === '/api/operation') return send(res,operation(store,{
+    key:params.get('key'),id:params.get('id') ?? undefined,
+    action:params.get('action') ?? undefined,station:params.get('station') ?? undefined,
+  }));
   if (path === '/api/report') return send(res,overview(state));
   if (path === '/api/pending') return send(res,pending(state,route));
   if (path === '/api/series') return send(res,series(state,route));

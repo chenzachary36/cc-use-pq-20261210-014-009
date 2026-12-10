@@ -10,7 +10,7 @@ export async function read(path,opts={}) {
 export function updateRequest(body,key) {
   return read('operate',{ method:'POST',headers:{ 'Content-Type':'application/json','X-Operation-Id':key },body:JSON.stringify(body) });
 }
-export function transaction({ signal,feedback,onReceipt }) {
+export function transaction({ signal,feedback,onReceipt,onReject }) {
   let pending=null;
   let busy=false;
   async function dispatch() {
@@ -22,10 +22,13 @@ export function transaction({ signal,feedback,onReceipt }) {
       pending=null;
       if (signal.aborted) return;
       feedback.replaceChildren(status('现场确认 · 第 '+receipt.sequence+' 版'));
-      await onReceipt(receipt,current.body);
+      await onReceipt?.(receipt,current.body,current.key);
     } catch (error) {
       if (signal.aborted) return;
-      if (!(error instanceof TypeError)) pending=null;
+      if (!(error instanceof TypeError)) {
+        pending=null;
+        await onReject?.(error,current.body,current.key);
+      }
       feedback.replaceChildren(status(pending ? '确认尚未收到，保留原办理内容。':error.message,true));
       if (pending) {
         const retry=button('重试原办理');
@@ -35,9 +38,9 @@ export function transaction({ signal,feedback,onReceipt }) {
     } finally { busy=false; }
   }
   return {
-    run(body) {
+    run(body,key=crypto.randomUUID()) {
       if (busy || pending) return;
-      pending={ key:crypto.randomUUID(),body };
+      pending={ key,body };
       return dispatch();
     },
     unsettled:() => Boolean(pending || busy),

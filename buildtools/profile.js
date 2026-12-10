@@ -1,4 +1,4 @@
-function collect() {
+export function collect() {
   window.trailMeasure={ layout:[],tasks:[],paint:[] };
   performance.setResourceTimingBufferSize(1200);
   for (const [type,key] of [['layout-shift','layout'],['longtask','tasks'],['paint','paint']]) {
@@ -51,28 +51,54 @@ async function capture(page,from) {
     };
   },from);
 }
+// One client owns a browser context, so localStorage survives a workstation
+// restart. reopen() discards the document and its in-page state while keeping
+// the context, network throttling and fault reporting for the new page.
 export async function instrument(browser,mobile=false) {
   const context=await browser.newContext({
     viewport:mobile ? { width:390,height:844 }:{ width:1280,height:900 },
     deviceScaleFactor:1,hasTouch:mobile,isMobile:mobile,acceptDownloads:true,
   });
   await context.addInitScript(collect);
-  const page=await context.newPage();
-  page.setDefaultTimeout(12000);
-  const cdp=await context.newCDPSession(page);
-  for (const name of ['Network.enable','Performance.enable','Network.clearBrowserCache']) await cdp.send(name);
-  if (mobile) {
-    await cdp.send('Network.emulateNetworkConditions',{
-      offline:false,latency:80,downloadThroughput:240000,uploadThroughput:100000,
-    });
-    await cdp.send('Emulation.setCPUThrottlingRate',{ rate:3 });
-  }
-  await page.coverage.startJSCoverage({ resetOnNavigation:false });
   const faults=[];
   const phases=[];
-  page.on('pageerror',error => faults.push(error.message));
-  async function step(name,action,navigation=false) {
+  const archived=[];
+  const exchanges=[];
+  let page=null;
+  let cdp=null;
+  async function mount() {
+    page=await context.newPage();
+    page.setDefaultTimeout(12000);
+    page.on('pageerror',error => faults.push(error.message));
+    page.on('response',response => {
+      const path=new URL(response.url()).pathname;
+      if (!path.startsWith('/api/')) return;
+      exchanges.push({ path,status:response.status(),method:response.request().method() });
+    });
+    cdp=await context.newCDPSession(page);
+    for (const name of ['Network.enable','Performance.enable','Network.clearBrowserCache']) await cdp.send(name);
+    if (mobile) {
+      await cdp.send('Network.emulateNetworkConditions',{
+        offline:false,latency:80,downloadThroughput:240000,uploadThroughput:100000,
+      });
+      await cdp.send('Emulation.setCPUThrottlingRate',{ rate:3 });
+    }
+    await page.coverage.startJSCoverage({ resetOnNavigation:false });
+  }
+  async function reopen() {
+    await cdp.send('Network.clearBrowserCache').catch(() => {});
+    try { archived.push(...await page.coverage.stopJSCoverage()); }
+    catch { /* coverage is optional */ }
+    await page.close();
+    await mount();
+    return page;
+  }
+  async function step(name,action,options=false) {
+    const fresh=options === 'fresh';
+    if (fresh) await reopen();
+    const navigation=fresh || options === true;
     const from=navigation ? 0:await page.evaluate(() => performance.now());
+    const mark=exchanges.length;
     let result;
     try { result=await action(page); }
     catch (error) {
@@ -80,17 +106,22 @@ export async function instrument(browser,mobile=false) {
       throw new Error(name+' · '+visible.slice(0,1200),{ cause:error });
     }
     const trace=await capture(page,from);
-    phases.push({ name,ms:trace.elapsed,cls:cls(trace.shifts),overflow:trace.overflow,
-      long:trace.tasks.map(item => item.value),paints:trace.paint,...partition(trace.resources) });
-    return result;
+    const phase={ name,ms:Math.max(0,trace.elapsed),cls:cls(trace.shifts),overflow:trace.overflow,
+      long:trace.tasks.map(item => item.value),paints:trace.paint,requests:exchanges.slice(mark),
+      ...partition(trace.resources) };
+    phases.push(phase);
+    return { ...phase,result };
   }
   async function finish() {
-    const coverage=(await page.coverage.stopJSCoverage()).filter(item => new URL(item.url).pathname.startsWith('/js/'))
+    const coverage=[...archived,...await page.coverage.stopJSCoverage()]
+      .filter(item => new URL(item.url).pathname.startsWith('/js/'))
       .map(item => ({ url:new URL(item.url).pathname,functions:item.functions.length,
         executed:item.functions.filter(fn => fn.ranges[0]?.count > 0).length,
         zeroRanges:item.functions.flatMap(fn => fn.ranges).filter(row => row.count === 0).length }));
     const timing=await cdp.send('Performance.getMetrics');
     return { phases,faults,coverage,runtime:timing.metrics.filter(row => /^(TaskDuration|LayoutDuration|ScriptDuration|JSHeapUsedSize)$/.test(row.name)) };
   }
-  return { page,step,finish,clearCache:() => cdp.send('Network.clearBrowserCache'),close:() => context.close() };
+  await mount();
+  return { get page() { return page; },step,finish,reopen,
+    clearCache:() => cdp.send('Network.clearBrowserCache'),close:() => context.close() };
 }

@@ -1,5 +1,6 @@
 import { box,button,clock,el,form,label,metric,panel,pick,status,table,timeInput } from './elements.js';
 import { read,refresher,transaction } from './channel.js';
+import { outstanding,remember,forget } from './outbox.js';
 
 function gateForm(item,data,mode,send) {
   const people=box('people',item.people,{ type:'number',min:1,max:6,required:true });
@@ -21,14 +22,60 @@ function gateForm(item,data,mode,send) {
 }
 export async function gate(root,mode,signal) {
   const feedback=el('div',{ 'aria-live':'polite' });
+  const recovery=el('div');
   const region=el('div');
   const editor=el('div');
   let chosen=null;
   let turn=0;
-  const sender=transaction({ signal,feedback,onReceipt:async() => {
-    chosen=null;
-    await reload();
-  }});
+  function drain() {
+    const rows=outstanding(mode);
+    if (!rows.length) {
+      // A notice is kept only when this visit actually finished a check.
+      if (recovery.dataset.open === 'yes') recovery.replaceChildren(status('未确认办理已核对完毕。'));
+      return;
+    }
+    const open=button('核对未确认办理（'+rows.length+'）');
+    open.addEventListener('click',async() => {
+      open.disabled=true;
+      recovery.dataset.open='yes';
+      try {
+        const { showRecovery }=await import('./recover.js');
+        await showRecovery(recovery,{ station:mode,rows,signal,onFresh:async id => {
+          chosen=id;
+          drain();
+          await reload();
+        },onResolved:() => {
+          drain();
+          reload().catch(error => {
+            if (!signal.aborted) feedback.replaceChildren(status(error.message,true));
+          });
+        } });
+      } catch (error) {
+        if (!signal.aborted) recovery.replaceChildren(status(error.message,true));
+      } finally { open.disabled=false; }
+    });
+    recovery.replaceChildren(panel(el('h2',{},'未确认办理'),open));
+  }
+  const sender=transaction({ signal,feedback,
+    onReceipt:async(receipt,body,key) => {
+      forget(mode,key);
+      drain();
+      chosen=null;
+      await reload();
+    },
+    onReject:reject,
+  });
+  const send=(body) => {
+    if (sender.unsettled()) return;
+    const key=crypto.randomUUID();
+    remember(mode,key,body);
+    return sender.run(body,key);
+  };
+  function reject(error,body,key) {
+    if (error instanceof TypeError) return;
+    forget(mode,key);
+    drain();
+  }
   async function reload() {
     const index=++turn;
     const data=await read(mode,{ signal });
@@ -40,7 +87,7 @@ export async function gate(root,mode,signal) {
       select.addEventListener('click',() => {
         if (sender.unsettled()) return;
         chosen=item.id;
-        editor.replaceChildren(gateForm(item,data,mode,sender.run));
+        editor.replaceChildren(gateForm(item,data,mode,send));
       });
       return [item.id,item.contact,item.title,item.people,item.readiness.reason,
         mode === 'entry' ? clock(item.window.last):clock(item.admitted),select];
@@ -50,9 +97,11 @@ export async function gate(root,mode,signal) {
         ['预约号','简称','步道','人数','状态',mode === 'entry' ? '最晚入场':'入场时点','办理'],candidates)
         : status('当前没有待办团队。'));
     const current=items.find(item => item.id === chosen);
-    editor.replaceChildren(current ? gateForm(current,data,mode,sender.run):null);
+    if (current) editor.replaceChildren(gateForm(current,data,mode,send));
+    else editor.replaceChildren();
   }
   root.replaceChildren(el('h1',{},mode === 'entry' ? '入场核验':'归还核验'),
-    feedback,region,editor,refresher('刷新岗位待办',signal,reload,feedback));
+    feedback,recovery,region,editor,refresher('刷新岗位待办',signal,reload,feedback));
+  drain();
   await reload();
 }

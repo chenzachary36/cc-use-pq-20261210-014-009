@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { application } from '../station/server.js';
 
 const base={ action:'reserve',route:'ridge',slot:'early',people:4,youngest:20,proof:'http-visit-proof',contact:'合成核验团',confirmed:true,minute:420,sequence:0 };
-async function setup(t) {
+async function setup(t,db=':memory:') {
   const root=await mkdtemp(join(tmpdir(),'trail-http-'));
-  const app=application(root);
+  const app=application(root,db);
   await new Promise((resolve,reject) => { app.once('error',reject); app.listen(0,'127.0.0.1',resolve); });
   t.after(async () => {
     await new Promise(resolve => app.close(resolve));
@@ -106,4 +106,62 @@ test('HTTP 输入解析、拒绝与资源缓存合同',async t => {
   assert.equal(await bundle.text(),'export const landmark = 1;');
   const sheet=await send('/style.css');
   assert.equal(sheet.headers.get('content-type'),'text/css; charset=utf-8');
+});
+
+test('重启后可按原办理凭证取回回执，未接收的凭证只给当前办理依据',async t => {
+  const dir=await mkdtemp(join(tmpdir(),'trail-http-'));
+  const database=join(dir,'trail.sqlite');
+  t.after(() => rm(dir,{ recursive:true,force:true }));
+  async function boot() {
+    const app=application(dir,database);
+    await new Promise((resolve,reject) => { app.once('error',reject); app.listen(0,'127.0.0.1',resolve); });
+    return { app,origin:'http://127.0.0.1:'+app.address().port };
+  }
+  const first=await boot();
+  try {
+    const send=(path,options) => fetch(first.origin+path,options);
+    assert.equal((await send('/api/operate',post(base,'restart-reserve-key'))).status,201);
+    assert.equal((await send('/api/operate',post({ action:'admit',id:'T0001',station:'entry',
+      people:4,minute:510,sequence:1,note:'现场核对' },'restart-admit-key'))).status,201);
+    assert.equal((await send('/api/operate',post({ action:'return',id:'T0001',station:'return',
+      people:4,minute:675,sequence:2,note:'全员折返',reason:'early' },'restart-return-key'))).status,201);
+    // The receipt was committed but the workstation never saw the response.
+    assert.equal((await send('/api/operate',post({ action:'tick',station:'control',minute:680,
+      sequence:3 },'restart-clock-key'))).status,201);
+  } finally {
+    await new Promise(resolve => first.app.close(resolve));
+  }
+  const second=await boot();
+  try {
+    const get=async path => {
+      const response=await fetch(second.origin+'/api/'+path);
+      assert.equal(response.status,200,path);
+      return response.json();
+    };
+    const found=await get('operation?key=restart-return-key&action=return&station=return');
+    assert.equal(found.state,'confirmed');
+    assert.equal(found.receipt.sequence,3);
+    assert.equal(found.record.returned,675);
+    assert.equal(found.record.returnNote,'全员折返');
+    assert.deepEqual(found.checks.map(row => row.action),['reserve','admit','return']);
+    assert.equal(found.version,4);
+    const missing=await get('operation?key=restart-never-sent&id=T0001&action=return&station=return');
+    assert.equal(missing.state,'elsewhere');
+    assert.equal(missing.current.returned,675);
+    assert.equal(missing.receipt,null);
+    // A later reservation is still open and gets the live version.
+    const send=(path,options) => fetch(second.origin+path,options);
+    assert.equal((await send('/api/operate',post({ ...base,route:'ridge',slot:'late',people:2,
+      youngest:20,proof:'http-visit-proof-b',contact:'后到团',sequence:4,minute:680 },'restart-second-key'))).status,201);
+    const open=await get('operation?key=restart-open-key&id=T0002&action=admit&station=entry');
+    assert.equal(open.state,'blocked');
+    assert.equal(open.ready.reason,'等候放行时段');
+    assert.equal(open.current.status,'预约有效');
+    assert.equal(open.record,null);
+    const wrongStation=await fetch(second.origin+'/api/operation?key=restart-return-key&action=return&station=entry');
+    assert.equal(wrongStation.status,403);
+    assert.equal((await wrongStation.json()).code,'station');
+  } finally {
+    await new Promise(resolve => second.app.close(resolve));
+  }
 });

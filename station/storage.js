@@ -48,5 +48,10 @@ export function openStore(filename) {
       throw error;
     }
   }
-  return { latest,at,accept,close:() => db.close() };
+  function receipt(key) {
+    token(key);
+    const row=stored.get(key);
+    return row ? JSON.parse(row.body) : null;
+  }
+  return { latest,at,accept,receipt,close:() => db.close() };
 }
